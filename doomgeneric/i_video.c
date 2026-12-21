@@ -287,7 +287,12 @@ void I_InitGraphics (void)
 
 
     /* Allocate screen to draw to */
+#ifdef PB_ZONE_SMALL
+	// PaperS3: the same 320x200 bytes as the front end's picture: draw there, no copy (64 KB less).
+	I_VideoBuffer = (byte*)DG_ScreenBuffer;
+#else
 	I_VideoBuffer = (byte*)Z_Malloc (SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);  // For DOOM to draw on
+#endif
 
 	screenvisible = true;
 
@@ -297,7 +302,9 @@ void I_InitGraphics (void)
 
 void I_ShutdownGraphics (void)
 {
+#ifndef PB_ZONE_SMALL
 	Z_Free (I_VideoBuffer);
+#endif
 }
 
 void I_StartFrame (void)
@@ -337,7 +344,7 @@ void I_FinishUpdate (void)
     line_in  = (unsigned char *) I_VideoBuffer;
     line_out = (unsigned char *) DG_ScreenBuffer;
 
-    y = SCREENHEIGHT;
+    y = line_in == line_out ? 0 : SCREENHEIGHT;
 
     while (y--)
     {

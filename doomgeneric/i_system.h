@@ -33,6 +33,7 @@ void I_Init (void);
 // to get the ammount of memory to malloc
 // for the zone management.
 byte*	I_ZoneBase (int *size);
+byte*	I_ZoneSmall (int need, int *size);   // PB_ZONE_SMALL
 
 boolean I_ConsoleStdout(void);
 

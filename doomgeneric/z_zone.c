@@ -63,6 +63,59 @@ typedef struct
 
 memzone_t*	mainzone;
 
+// PaperS3 (no MMU): 8 MB shared with Linux rarely has one free block of 1 MB, so the zone is several
+// chunks (I_ZoneBase returns one per call until the -kb total is reached). Each chunk is a complete
+// memzone_t; Z_Malloc tries them in turn, Z_Free finds a block's chunk by address. Z_Init takes
+// one chunk; Z_Malloc adds one only when every chunk is full, so Doom's ordinary mallocs (WAD
+// directory, file buffers) made before then still find memory.
+#ifdef PB_ZONE_SMALL
+#define MAXZONES 96
+#else
+#define MAXZONES 32
+#endif
+static memzone_t* zones[MAXZONES];
+static int nzones;
+
+void Z_ClearZone (memzone_t* zone);
+
+static int Z_Add (byte* base, int size)
+{
+    if (base == NULL)
+        return 0;
+    zones[nzones] = (memzone_t *) base;
+    zones[nzones]->size = size;
+    Z_ClearZone (zones[nzones]);
+    ++nzones;
+    printf ("zone: +%i KiB (%i chunks)\n", size / 1024, nzones);
+    return 1;
+}
+
+static int Z_Grow (void)
+{
+    int size;
+    byte* base = nzones < MAXZONES ? I_ZoneBase (&size) : NULL;
+    return Z_Add (base, size);
+}
+
+#ifdef PB_ZONE_SMALL
+static int Z_GrowSmall (int need)
+{
+    int size;
+    byte* base = nzones < MAXZONES ? I_ZoneSmall (need, &size) : NULL;
+    return Z_Add (base, size);
+}
+#endif
+
+static memzone_t* Z_ZoneOf (void* p)
+{
+    int i;
+    for (i = 0; i < nzones; ++i)
+        if ((byte *)p >= (byte *)zones[i] && (byte *)p < (byte *)zones[i] + zones[i]->size)
+            return zones[i];
+    I_Error ("Z_ZoneOf: %p is in no zone", p);
+    return NULL;
+}
+
 
 
 //
@@ -96,27 +149,9 @@ void Z_ClearZone (memzone_t* zone)
 //
 void Z_Init (void)
 {
-    memblock_t*	block;
-    int		size;
-
-    mainzone = (memzone_t *)I_ZoneBase (&size);
-    mainzone->size = size;
-
-    // set the entire zone to one free block
-    mainzone->blocklist.next =
-	mainzone->blocklist.prev =
-	block = (memblock_t *)( (byte *)mainzone + sizeof(memzone_t) );
-
-    mainzone->blocklist.user = (void *)mainzone;
-    mainzone->blocklist.tag = PU_STATIC;
-    mainzone->rover = block;
-	
-    block->prev = block->next = &mainzone->blocklist;
-
-    // free block
-    block->tag = PU_FREE;
-    
-    block->size = mainzone->size - sizeof(memzone_t);
+    if (!Z_Grow ())
+        I_Error ("Z_Init: no zone memory");
+    mainzone = zones[0];
 }
 
 
@@ -128,10 +163,13 @@ void Z_Free (void* ptr)
     memblock_t*		block;
     memblock_t*		other;
 	
+    memzone_t*		zone;
+
     block = (memblock_t *) ( (byte *)ptr - sizeof(memblock_t));
 
     if (block->id != ZONEID)
 	I_Error ("Z_Free: freed a pointer without ZONEID");
+    zone = Z_ZoneOf (block);
 		
     if (block->tag != PU_FREE && block->user != NULL)
     {
@@ -153,8 +191,8 @@ void Z_Free (void* ptr)
         other->next = block->next;
         other->next->prev = other;
 
-        if (block == mainzone->rover)
-            mainzone->rover = other;
+        if (block == zone->rover)
+            zone->rover = other;
 
         block = other;
     }
@@ -167,8 +205,8 @@ void Z_Free (void* ptr)
         block->next = other->next;
         block->next->prev = block;
 
-        if (other == mainzone->rover)
-            mainzone->rover = block;
+        if (other == zone->rover)
+            zone->rover = block;
     }
 }
 
@@ -181,11 +219,65 @@ void Z_Free (void* ptr)
 #define MINFRAGMENT		64
 
 
+static void* Z_MallocIn (memzone_t* mainzone, int size, int tag, void* user);
+
 void*
 Z_Malloc
 ( int		size,
   int		tag,
   void*		user )
+{
+    static int last;
+    int i;
+    void* result;
+
+#ifdef PB_ZONE_SMALL
+    // Small blocks go to the small pieces (I_ZoneSmall) first, which keeps the big chunks for what
+    // only fits there (64 KB pictures, a level's lines).
+    static int last_small;
+    if (size <= 31*1024)
+    {
+        for (;;)
+        {
+            for (i = 0; i < nzones; ++i)
+            {
+                int z = (last_small + i) % nzones;
+                if (zones[z]->size > 32*1024)
+                    continue;
+                result = Z_MallocIn (zones[z], size, tag, user);
+                if (result != NULL)
+                {
+                    last_small = z;
+                    return result;
+                }
+            }
+            if (!Z_GrowSmall (size))
+                break;
+        }
+    }
+#endif
+
+    // Try the chunk that served the last request first, then the others.
+    for (;;)
+    {
+        for (i = 0; i < nzones; ++i)
+        {
+            int z = (last + i) % nzones;
+            result = Z_MallocIn (zones[z], size, tag, user);
+            if (result != NULL)
+            {
+                last = z;
+                return result;
+            }
+        }
+        if (!Z_Grow ())
+            break;
+    }
+    I_Error ("Z_Malloc: failed on allocation of %i bytes", size);
+    return NULL;
+}
+
+static void* Z_MallocIn (memzone_t* mainzone, int size, int tag, void* user)
 {
     int		extra;
     memblock_t*	start;
@@ -218,8 +310,8 @@ Z_Malloc
     {
         if (rover == start)
         {
-            // scanned all the way around the list
-            I_Error ("Z_Malloc: failed on allocation of %i bytes", size);
+            // scanned all the way around this chunk's list
+            return NULL;
         }
 	
         if (rover->tag != PU_FREE)
@@ -301,9 +393,11 @@ Z_FreeTags
 {
     memblock_t*	block;
     memblock_t*	next;
-	
-    for (block = mainzone->blocklist.next ;
-	 block != &mainzone->blocklist ;
+    int z;
+
+    for (z = 0; z < nzones; ++z)
+    for (block = zones[z]->blocklist.next ;
+	 block != &zones[z]->blocklist ;
 	 block = next)
     {
 	// get link before freeing
@@ -400,10 +494,12 @@ void Z_FileDumpHeap (FILE* f)
 void Z_CheckHeap (void)
 {
     memblock_t*	block;
-	
-    for (block = mainzone->blocklist.next ; ; block = block->next)
+    int z;
+
+    for (z = 0; z < nzones; ++z)
+    for (block = zones[z]->blocklist.next ; ; block = block->next)
     {
-	if (block->next == &mainzone->blocklist)
+	if (block->next == &zones[z]->blocklist)
 	{
 	    // all blocks have been hit
 	    break;
@@ -468,10 +564,12 @@ int Z_FreeMemory (void)
     memblock_t*		block;
     int			free;
 	
+    int z;
     free = 0;
-    
-    for (block = mainzone->blocklist.next ;
-         block != &mainzone->blocklist;
+
+    for (z = 0; z < nzones; ++z)
+    for (block = zones[z]->blocklist.next ;
+         block != &zones[z]->blocklist;
          block = block->next)
     {
         if (block->tag == PU_FREE || block->tag >= PU_PURGELEVEL)
@@ -483,6 +581,10 @@ int Z_FreeMemory (void)
 
 unsigned int Z_ZoneSize(void)
 {
-    return mainzone->size;
+    unsigned int total = 0;
+    int z;
+    for (z = 0; z < nzones; ++z)
+        total += zones[z]->size;
+    return total;
 }
 

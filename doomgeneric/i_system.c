@@ -130,6 +130,36 @@ static byte *AutoAllocMemory(int *size, int default_ram, int min_ram)
     return zonemem;
 }
 
+#ifdef PB_ZONE_SMALL
+// PaperS3: with a game loaded in RAM, most of what is left is in pieces under 64 KiB, which I_ZoneBase
+// can't use. This gives the zone those: one 16 or 32 KiB piece per call with room for a block of `need`
+// bytes, only while the kernel keeps some of that size (and everything smaller) for itself. NULL when
+// there are no more.
+#include <sys/mman.h>
+byte *I_ZoneSmall (int need, int *size)
+{
+    static const struct { int order, keep; } kind[] = { { 2, 6 }, { 3, 1 } };
+    unsigned n[4] = { 0, 0, 0, 0 };
+    int i;
+    FILE *f = fopen("/proc/buddyinfo", "r");
+    if (f == NULL)
+        return NULL;
+    i = fscanf(f, "Node %*d, zone %*s %u %u %u %u", &n[0], &n[1], &n[2], &n[3]);
+    fclose(f);
+    for (i = 0; i < 2; ++i)
+    {
+        void *p;
+        if (need > (4096 << kind[i].order) - 128 || (int) n[kind[i].order] <= kind[i].keep)
+            continue;
+        *size = 4096 << kind[i].order;
+        p = mmap(NULL, *size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED)
+            return p;
+    }
+    return NULL;
+}
+#endif
+
 byte *I_ZoneBase (int *size)
 {
     byte *zonemem;
@@ -141,6 +171,43 @@ byte *I_ZoneBase (int *size)
     //
     // Specify the heap size, in MiB (default 16).
     //
+
+    // PaperS3: -kb <KiB> is the zone total, returned in chunks: Z_Init calls this until it returns
+    // NULL. No MMU and 8 MB shared with Linux: take the biggest blocks the kernel has (sizes just
+    // under a power of two, so malloc's header fits the buddy block), down to 60 KiB.
+    p = M_CheckParmWithArgs("-kb", 1);
+
+    if (p > 0)
+    {
+        static int total, want = -1;
+        static const int sizes[] = { 1020, 508, 252, 124, 60 };
+        int i;
+        if (want < 0)
+            want = atoi(myargv[p+1]) * 1024;
+        if (total >= want)
+            return NULL;
+        for (i = 0; i < 5; ++i)
+        {
+            int s = sizes[i] * 1024;
+            if (s > want - total + 60 * 1024)
+                continue;
+#ifdef PB_ZONE_FIRST
+            // The first chunk is taken before anything else: leave blocks for the buffers after it.
+            if (total == 0 && s > PB_ZONE_FIRST * 1024)
+                continue;
+#endif
+            zonemem = malloc(s);
+            if (zonemem != NULL)
+            {
+                *size = s;
+                total += s;
+                return zonemem;
+            }
+        }
+        if (total == 0)
+            I_Error("Unable to allocate zone memory (-kb %i)", want / 1024);
+        return NULL;
+    }
 
     p = M_CheckParmWithArgs("-mb", 1);
 
